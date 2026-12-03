@@ -1,8 +1,8 @@
 """Tests the plugin headless in the QGIS Python environment (Windows).
 
-  python-qgis-ltr.bat tests\\test_algorithm.py <folder with lasR example data>
+  python-qgis-ltr.bat tests\\test_algorithm.py [folder with lasR example data]
 
-The example data are lasR's inst/extdata files (e.g. pylasr-windows-wheels\\lasR\\inst\\extdata).
+The example data are lasR's inst/extdata files (default: ..\\pylasr-windows-wheels\\lasR\\inst\\extdata).
 pylasr is installed from the pinned release into a temporary folder, not into the QGIS profile.
 """
 
@@ -15,7 +15,7 @@ import traceback
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from qgis.core import QgsApplication, QgsProcessingContext, QgsProcessingFeedback, QgsRasterLayer, QgsVectorLayer  # noqa: E402
+from qgis.core import QgsApplication, QgsProcessingContext, QgsProcessingFeedback, QgsVectorLayer, QgsWkbTypes  # noqa: E402
 
 app = QgsApplication([], False)
 app.initQgis()
@@ -42,107 +42,165 @@ def check(name, condition, detail=""):
         failures.append(name)
 
 
-def unique_ids(raster_path):
-    from osgeo import gdal
+def run(params):
+    return processing.run(ALG, params, context=QgsProcessingContext(), feedback=QgsProcessingFeedback())
+
+
+def features(path):
+    layer = QgsVectorLayer(path, "l", "ogr")
+    rows = [(f.geometry(), {n: f[n] for n in layer.fields().names()}) for f in layer.getFeatures()]
+    return layer.wkbType(), layer.fields().names(), rows
+
+
+def count_points(pylasr, files, *filters):
+    """Number of points matching all filters."""
+    p = pylasr.summarise(filter=list(filters)) if filters else pylasr.summarise()
+    p.set_verbose(False)
+    return p.execute(files)["data"][0]["summary"]["npoints"]
+
+
+def raster_ids(pylasr, laz, tmp):
+    """treeIDs stored in a LAZ (max per 1 m cell)."""
     import numpy as np
-    ds = gdal.Open(raster_path)
-    band = ds.GetRasterBand(1)
-    data = band.ReadAsArray()
-    nodata = band.GetNoDataValue()
-    mask = np.isfinite(data) & (data > 0)
-    if nodata is not None:
-        mask &= data != nodata
-    return set(np.unique(data[mask]).astype(int).tolist())
-
-
-def point_tree_ids(pylasr, laz, tmp):
-    """treeIDs stored in a segmented LAZ (max per 1 m cell)."""
+    from osgeo import gdal
     out = os.path.join(tmp, "treeid_check.tif")
     p = pylasr.rasterize(1.0, 1.0, ["treeID_max"], ofile=out)
     p.set_verbose(False)
     p.execute([laz])
-    return unique_ids(out)
+    ds = gdal.Open(out)
+    data = ds.GetRasterBand(1).ReadAsArray()
+    ids = set(np.unique(data[np.isfinite(data) & (data > 0)]).astype(int).tolist())
+    ds = None
+    os.remove(out)
+    return ids
 
 
-def run(params):
-    feedback = QgsProcessingFeedback()
-    context = QgsProcessingContext()
-    return processing.run(ALG, params, context=context, feedback=feedback)
+def files_in(folder):
+    return sorted(os.listdir(folder))
 
 
 def main(extdata):
     provider = AlsTreesSegmentationProvider()  # must stay referenced, like in the plugin
     QgsApplication.processingRegistry().addProvider(provider)
-    main.provider = provider
-    single = os.path.join(extdata, "MixedConifer.las")
 
-    # --- install pylasr like the plugin does
-    check("pylasr not installed yet", pylasr_installer.load_pylasr() is None or "pylasr" in sys.modules)
-    wheel = pylasr_installer.select_wheel(pylasr_installer.fetch_manifest())
-    folder = pylasr_installer.install(wheel)
-    pylasr, restart = pylasr_installer.activate(folder)
-    check("pylasr installed from release", not restart and pylasr.__version__ == wheel["pylasr_version"],
-          pylasr.__version__)
+    wheel_file = os.environ.get("ALS_TEST_WHEEL")
+    if wheel_file:  # unreleased build: same install path, file:// URL
+        import json
+        from pathlib import Path
+        with open(wheel_file + ".json", encoding="utf-8") as f:
+            wheel = json.load(f)
+        wheel["url"] = Path(wheel_file).resolve().as_uri()
+    else:
+        wheel = pylasr_installer.select_wheel(pylasr_installer.fetch_manifest())
+    pylasr, restart = pylasr_installer.activate(pylasr_installer.install(wheel))
+    check("pylasr installed", not restart and pylasr.__version__ == wheel["pylasr_version"]
+          and pylasr_installer.is_supported(pylasr.__version__), pylasr.__version__)
+
+    # Inputs: one LAZ file, and the same data as LAZ tiles
+    single = os.path.join(TMP, "single")
+    tiles = os.path.join(TMP, "tiles")
+    for folder, chunk in ((single, 0), (tiles, 50)):
+        os.makedirs(folder)
+        p = pylasr.write_las(os.path.join(folder, "*.laz"))
+        p.set_verbose(False)
+        if chunk:
+            p.set_chunk(chunk)
+        p.execute([os.path.join(extdata, "MixedConifer.las")])
 
     # --- parameter validation
     alg = QgsApplication.processingRegistry().algorithmById(ALG)
-    ok, msg = alg.checkParameterValues({"OUTPUT_FOLDER": TMP}, QgsProcessingContext())
-    check("rejects missing input", not ok, msg)
+    empty = os.path.join(TMP, "empty")
+    os.makedirs(empty)
+    shutil.copy(os.path.join(extdata, "Example.las"), empty)
+    ok, msg = alg.checkParameterValues({"INPUT_FOLDER": empty, "OUTPUT_FOLDER": TMP}, QgsProcessingContext())
+    check("rejects folder without LAZ", not ok, msg)
 
-    # --- 1: single file, defaults
-    out1 = os.path.join(TMP, "single")
-    res = run({"INPUT_FILES": [single], "OUTPUT_FOLDER": out1})
-    tops = QgsVectorLayer(res["TREE_TOPS"], "tops", "ogr")
-    crowns = QgsRasterLayer(res["CROWNS"], "crowns")
-    crown_ids = unique_ids(res["CROWNS"])
-    check("tree tops layer", tops.isValid() and tops.featureCount() > 100, tops.featureCount())
-    check("crowns raster", crowns.isValid() and len(crown_ids) > 100, len(crown_ids))
-    check("CHM is pit filled", res["CHM"].endswith("chm_filled.tif") and os.path.exists(res["CHM"]))
-    check("CRS kept", crowns.crs().authid() == "EPSG:26912", crowns.crs().authid())
-    check("band names", crowns.bandName(1).endswith("treeID") and
-          QgsRasterLayer(res["CHM"], "chm").bandName(1).endswith("CHM"), crowns.bandName(1))
-    check("one segmented LAZ", [os.path.basename(p) for p in res["SEGMENTED_POINT_CLOUDS"]] ==
-          ["MixedConifer_segmented.laz"], res["SEGMENTED_POINT_CLOUDS"])
-    laz_ids = point_tree_ids(pylasr, res["SEGMENTED_POINT_CLOUDS"][0], TMP)
-    check("points carry crown treeIDs", len(laz_ids) > 100 and laz_ids <= crown_ids,
-          f"{len(laz_ids)} IDs in LAZ, {len(laz_ids - crown_ids)} not in crowns")
+    # --- 1: defaults -> only the two GeoPackages
+    out1 = os.path.join(TMP, "out1")
+    res = run({"INPUT_FOLDER": single, "OUTPUT_FOLDER": out1})
+    check("default output: only tree_tops.gpkg and crowns.gpkg", files_in(out1) == ["crowns.gpkg", "tree_tops.gpkg"],
+          files_in(out1))
+    check("no intermediate outputs returned", not (res["CHM"] or res["DTM"] or res["ECHM"] or res["NORMALIZED"]))
+    wkb, fields, tops = features(res["TREE_TOPS"])
+    zs = [r["Z"] for _, r in tops]
+    check("tree tops: points with treeID and Z", QgsWkbTypes.geometryType(wkb) == QgsWkbTypes.PointGeometry and {"treeID", "Z"} <= set(fields), (wkb, fields))
+    check("tree tops: count and heights", len(tops) > 100 and min(zs) >= 2 and max(zs) < 45,
+          f"{len(tops)} tops, Z {min(zs):.1f}..{max(zs):.1f} m")
+    wkb, fields, crowns = features(res["CROWNS"])
+    check("crowns: polygons with treeID, Z, area_m2", QgsWkbTypes.geometryType(wkb) == QgsWkbTypes.PolygonGeometry and
+          {"treeID", "Z", "area_m2"} <= set(fields), (wkb, fields))
+    crown_ids = [r["treeID"] for _, r in crowns]
+    top_ids = {r["treeID"] for _, r in tops if r["treeID"]}
+    check("crowns: one feature per tree, all with a tree top", len(crown_ids) == len(set(crown_ids))
+          and set(crown_ids) <= top_ids and abs(len(crowns) - len(tops)) <= 0.05 * len(tops),
+          f"{len(crowns)} crowns, {len(tops)} tops")
+    check("tree IDs start at 1, all tops have an ID", min(top_ids) >= 1 and len(top_ids) == len(tops),
+          f"min {min(top_ids)}")
+    check("crowns: areas plausible", all(1 <= r["area_m2"] < 1300 for _, r in crowns),
+          f"{min(r['area_m2'] for _, r in crowns):.1f}..{max(r['area_m2'] for _, r in crowns):.1f} m2")
+    tops_inside = sum(1 for g, r in tops if r["treeID"] and any(
+        cr["treeID"] == r["treeID"] and cg.contains(g) for cg, cr in crowns))
+    check("tree tops lie inside their crown", tops_inside >= 0.95 * len(top_ids), f"{tops_inside}/{len(top_ids)}")
 
-    # --- 2: rerun into the same folder: blocked while a result is open, then replaced
+    # --- 2: all intermediates in a separate folder
+    out2 = os.path.join(TMP, "out2")
+    inter = os.path.join(TMP, "intermediate")
+    res2 = run({"INPUT_FOLDER": single, "OUTPUT_FOLDER": out2, "INTERMEDIATE_FOLDER": inter,
+                "KEEP_CHM": True, "KEEP_DTM": True, "KEEP_ECHM": True, "KEEP_NORMALIZED": True})
+    check("vectors in output folder", files_in(out2) == ["crowns.gpkg", "tree_tops.gpkg"], files_in(out2))
+    check("intermediates in their folder", files_in(inter) ==
+          ["MixedConifer_normalized.laz", "chm.tif", "dtm.tif", "echm.tif"], files_in(inter))
+    norm = res2["NORMALIZED"]
+    check("normalized LAZ: no noise points", count_points(pylasr, norm, "Classification %in% 7 18") == 0)
+    check("normalized LAZ: Z is height above ground", count_points(pylasr, norm, "Z < -1") == 0
+          and count_points(pylasr, norm, "Classification == 2", "Z > 0.5") < 0.01 * count_points(pylasr, norm, "Classification == 2"))
+    ids = raster_ids(pylasr, norm[0], TMP)
+    _, _, crowns2 = features(res2["CROWNS"])
+    check("normalized LAZ: treeIDs of the crowns", len(ids) > 100 and ids <= {r["treeID"] for _, r in crowns2},
+          f"{len(ids)} IDs")
+
+    # --- 3: noise removal and ground decimation reduce the points
+    out3a, out3b = os.path.join(TMP, "out3a"), os.path.join(TMP, "out3b")
+    base = {"INPUT_FOLDER": single, "KEEP_NORMALIZED": True, "THREADS": 2}
+    na = run(dict(base, OUTPUT_FOLDER=out3a, REMOVE_NOISE=False, GROUND_DECIMATION=0))["NORMALIZED"]
+    nb = run(dict(base, OUTPUT_FOLDER=out3b, REMOVE_NOISE=True, GROUND_DECIMATION=1.0))["NORMALIZED"]
+    pa, pb = count_points(pylasr, na), count_points(pylasr, nb)
+    ga, gb = count_points(pylasr, na, "Classification == 2"), count_points(pylasr, nb, "Classification == 2")
+    check("ground decimation thins only ground", gb < ga and pa - pb >= ga - gb, f"ground {ga} -> {gb}, all {pa} -> {pb}")
+
+    # --- 4: rerun while a result is open in QGIS -> clear message
+    layer = QgsVectorLayer(res["TREE_TOPS"], "open", "ogr")
     try:
-        run({"INPUT_FILES": [single], "OUTPUT_FOLDER": out1})
+        run({"INPUT_FOLDER": single, "OUTPUT_FOLDER": out1})
         check("open output reported", False, "no error")
     except Exception as e:
-        check("open output reported", "is in use" in str(e), str(e)[-90:])
-    tops_count = tops.featureCount()
-    del tops, crowns  # release the files
+        check("open output reported", "is in use" in str(e), str(e)[-80:])
+    del layer
 
-    # no CSF, no pit fill, no LAZ
-    classified = res["SEGMENTED_POINT_CLOUDS"][0]
-    res2 = run({"INPUT_FILES": [classified], "OUTPUT_FOLDER": out1, "CLASSIFY_GROUND": False,
-                "PIT_FILL": False, "WRITE_POINT_CLOUD": False, "WINDOW_SIZE": 3, "THREADS": 1})
-    check("without CSF/pit fill", os.path.basename(res2["CHM"]) == "chm.tif"
-          and not os.path.exists(os.path.join(out1, "chm_filled.tif")) and not res2["SEGMENTED_POINT_CLOUDS"])
-    tops2 = QgsVectorLayer(res2["TREE_TOPS"], "tops", "ogr").featureCount()
-    check("smaller window finds more tree tops", tops2 > tops_count, f"{tops2} vs {tops_count}")
+    # --- 5: without CSF / pit fill / smoothing (input already classified)
+    out5 = os.path.join(TMP, "out5")
+    classified = os.path.join(TMP, "classified")
+    os.makedirs(classified)
+    shutil.copy(norm[0], classified)
+    res5 = run({"INPUT_FOLDER": classified, "OUTPUT_FOLDER": out5, "CLASSIFY_GROUND": False, "PIT_FILL": False,
+                "SMOOTH": 0, "KEEP_ECHM": True})
+    n5 = len(features(res5["TREE_TOPS"])[2])
+    check("without enhancement: more tree tops, no eCHM", n5 > len(tops) and not res5["ECHM"],
+          f"{n5} vs {len(tops)} tops")
 
-    # --- 3: folder with 4 tiles
-    tiles = os.path.join(TMP, "tiles")
-    os.makedirs(tiles)
-    t = pylasr.write_las(os.path.join(tiles, "*.las"))
-    t.set_chunk(50)
-    t.set_verbose(False)
-    t.execute([single])
-    tile_files = sorted(os.listdir(tiles))
-    check("tiles created", len(tile_files) > 1, tile_files)
-    out3 = os.path.join(TMP, "tiled")
-    res3 = run({"INPUT_FOLDER": tiles, "OUTPUT_FOLDER": out3, "THREADS": 2})
-    tile_ids = unique_ids(res3["CROWNS"])
-    check("tiles: one crowns raster over all tiles", abs(len(tile_ids) - len(crown_ids)) <= 0.1 * len(crown_ids),
-          f"{len(tile_ids)} crowns (single file: {len(crown_ids)})")
-    check("tiles: one segmented LAZ per tile", len(res3["SEGMENTED_POINT_CLOUDS"]) == len(tile_files),
-          [os.path.basename(p) for p in res3["SEGMENTED_POINT_CLOUDS"]])
-    ids_per_tile = [point_tree_ids(pylasr, p, TMP) for p in res3["SEGMENTED_POINT_CLOUDS"]]
-    check("tiles: treeIDs match the merged crowns raster", set().union(*ids_per_tile) <= tile_ids)
+    # --- 6: chunks and tiles give the same trees
+    for name, params in (("chunks of 40 m", {"INPUT_FOLDER": single, "CHUNK": 40, "THREADS": 2}),
+                         ("tiles", {"INPUT_FOLDER": tiles, "THREADS": 2})):
+        r = run(dict(params, OUTPUT_FOLDER=os.path.join(TMP, name.replace(" ", "_"))))
+        _, _, t = features(r["TREE_TOPS"])
+        _, _, c = features(r["CROWNS"])
+        ids_c = [x["treeID"] for _, x in c]
+        ids_t = {x["treeID"] for _, x in t}
+        check(f"{name}: same trees as one file, every crown has its tree top",
+              abs(len(t) - len(tops)) <= 0.05 * len(tops) and abs(len(c) - len(crowns)) <= 0.05 * len(crowns)
+              and len(ids_c) == len(set(ids_c)) and set(ids_c) <= ids_t,
+              f"{len(t)} tops, {len(c)} crowns, {len(set(ids_c) - ids_t)} crowns without top "
+              f"(one file: {len(tops)} tops, {len(crowns)} crowns)")
 
 
 if __name__ == "__main__":

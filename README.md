@@ -3,20 +3,28 @@
 Individual tree segmentation of airborne laser scanning (ALS) point clouds in QGIS, using
 [lasR](https://github.com/r-lidar/lasR) through its Python bindings **pylasr**.
 
-![Result in QGIS: tree tops over crowns](docs/result.png)
+![Result in QGIS: tree tops and crown polygons](docs/result.png)
 
 ## Workflow
 
-One pass over the input point clouds:
+All steps run in one lasR pass over the point clouds:
 
-1. **Ground classification** with the Cloth Simulation Filter (CSF). Optional; without it, the
-   input must already contain ground points (class 2).
-2. **Height above ground**, interpolated from a TIN of the ground points.
-3. **Canopy height model** (CHM): highest point per cell.
-4. **Pit filling** of the CHM (optional).
-5. **Tree tops**: local maxima of the CHM.
-6. **Crowns**: region growing from the tree tops (Dalponte & Coomes 2016).
-7. **Point cloud labelling**: each point gets the crown's ID as the attribute `treeID`.
+| # | Step | lasR stage | Option |
+|---|---|---|---|
+| 1 | Classify noise (isolated voxel filter) | `classify_with_ivf` | on/off (on) |
+| 2 | Remove noise (classes 7 and 18) | `delete_points` | with 1 |
+| – | Classify ground (Cloth Simulation Filter) | `classify_with_csf` | on/off (on) |
+| 3 | Decimate the ground points (one per cell) | `sampling_pixel` on class 2 | cell size, 0 = off |
+| 4 | Triangulate the ground points (TIN) | `triangulate` | |
+| 5 | Rasterize the TIN (DTM) | `rasterize_triangulation` | only if the DTM is kept |
+| 6 | Normalize the point cloud (Z = height above ground) | `transform_with` | |
+| 7 | CHM: highest point per cell | `rasterize(max)` | resolution |
+| 8 | CHM enhancement: pit filling (St-Onge 2008) | `pit_fill` | on/off (on) |
+| 9 | Smooth the CHM (mean in a circular window) | `focal` | window in m, 0 = off |
+| 10 | Tree tops: local maxima of the enhanced CHM | `local_maximum_raster` | window size, minimum height |
+| 11 | Crowns: region growing (Dalponte & Coomes 2016) | `region_growing` | th_tree, th_seed, th_cr, max crown width |
+
+Afterwards, the plugin writes the tree tops and crowns as GeoPackages, using GDAL/OGR.
 
 ## Requirements
 
@@ -34,12 +42,10 @@ One pass over the input point clouds:
 2. In QGIS, go to **Plugins → Manage and Install Plugins → Install from ZIP** and select the file.
 3. On first start, the message bar shows *"pylasr (lasR) is not installed yet"*. Click
    **Install pylasr…**, or use **Plugins → ALS Trees Segmentation → Install / update pylasr…**.
-   - After you confirm, the plugin downloads the pylasr wheel matching your QGIS (about 1 MB)
-     from the pinned [pylasr-windows-wheels release](https://github.com/hajofuchs/pylasr-windows-wheels/releases/tag/lasR-0.22.0).
+   - After you confirm, the plugin downloads the matching pylasr wheel (about 1 MB) from the
+     pinned [pylasr-windows-wheels release](https://github.com/hajofuchs/pylasr-windows-wheels/releases/tag/lasR-0.22.0-2).
    - It checks the file's SHA256 and installs it into `<QGIS profile>/python/dependencies/`.
    - No restart is needed for the first installation.
-
-![Install hint in the message bar](docs/install_hint.png)
 
 ## Usage
 
@@ -49,54 +55,63 @@ and the graphical modeler work as for any Processing algorithm.
 
 ![Dialog](docs/dialog.png)
 
+![Dialog, lower part: threads, chunks and outputs](docs/dialog_outputs.png)
+
 | Parameter | Default | Meaning |
 |---|---|---|
-| Input LAS/LAZ files | – | One or more point cloud files |
-| Input folder | – | Folder with LAS/LAZ files (not recursive). Can be combined with the file list. |
-| Classify ground with CSF | yes | Ground classification. Turn off if the files already contain class 2 |
-| CHM resolution (m) | 0.5 | Cell size of the canopy height model and the crowns raster |
-| Pit fill the CHM | yes | Removes pits and spikes in the CHM before detecting trees |
+| Input folder with LAZ / COPC files | – | All `.laz` and `.copc.laz` files in the folder (not recursive), processed as one data set: adjacent tiles, same CRS |
+| Classify and remove noise | yes | Isolated voxel filter. Advanced: voxel size 5 m, minimum 6 points |
+| Classify ground with CSF | yes | Turn off if the files already contain ground points (class 2) |
+| Ground decimation (m) | 0.5 | Keeps one ground point per cell for a smaller TIN; 0 = all ground points |
+| DTM resolution (m) | 1.0 | Only used if the DTM is kept |
+| CHM resolution (m) | 0.5 | Cell size of the CHM and crowns |
+| CHM enhancement: pit filling | yes | St-Onge (2008) |
+| CHM smoothing window (m) | 1.0 | Diameter of the mean filter; 0 = off |
 | Tree tops: window size (m) | 5 | Diameter of the moving window; smaller values find more and smaller trees |
-| Tree tops: minimum height (m) | 2 | Lowest height above ground of a tree top |
+| Tree tops: minimum height (m) | 2 | Lowest tree top |
 | Region growing: th_tree (m) | 2 | Minimum height of crown cells |
 | Region growing: th_seed | 0.45 | A cell joins a crown if its height > th_seed × tree top height |
 | Region growing: th_cr | 0.55 | … and > th_cr × mean height of the crown |
 | Region growing: max crown width (m) | 20 | Maximum crown diameter |
-| Write segmented point cloud | yes | Writes `<input>_segmented.laz` with the attribute `treeID` |
 | Number of threads | half of the CPU cores | See below |
-| Output folder | temporary | Folder for all outputs |
+| Chunk size (m) | 0 | 0 = whole files; > 0 cuts the data into square chunks |
+| Output folder | temporary | Tree tops and crowns |
+| Keep CHM / DTM / enhanced CHM / normalized point cloud | no | Intermediate products, otherwise deleted |
+| Folder for intermediate products | output folder | Where kept intermediate products are written |
 
-**Several files** are processed as one data set: adjacent tiles with the same CRS. The rasters
-and tree tops cover all files, and tile borders are handled with a buffer.
-
-**Threads:**
-- A single file is processed with all threads.
-- Several files are processed in parallel, one file per thread. Memory use grows with the number
-  of threads.
+**Threads and chunks:**
+- Without chunks, a single file is processed with all threads, and several files in parallel, one
+  file per thread.
+- With a chunk size, the chunks are processed in parallel. This needs less memory for large files.
+- Tile and chunk borders are handled with a buffer. A tree crossing a border keeps a single ID.
 
 ### Outputs
 
-| File | Content | Loaded into QGIS |
+| File | Content | Default |
 |---|---|---|
-| `tree_tops.gpkg` | Tree tops (points, Z = height above ground) | yes |
-| `crowns.tif` | Tree ID per cell, 0 = no tree | yes, one random colour per tree |
-| `chm_filled.tif` / `chm.tif` | Canopy height model (with / without pit filling) | yes |
-| `<input>_segmented.laz` | Input points (original Z, ground classified by CSF if enabled) plus `HAG` (height above ground) and `treeID` | no; QGIS indexes large point clouds when loading |
+| `tree_tops.gpkg` | Points; `treeID`, `Z` = tree height (m) | always |
+| `crowns.gpkg` | Polygons; `treeID`, `Z` = tree height (m), `area_m2` | always |
+| `chm.tif` | Canopy height model | optional |
+| `dtm.tif` | Digital terrain model | optional |
+| `echm.tif` | Enhanced CHM used for the detection (pit filled and/or smoothed) | optional |
+| `<input>_normalized.laz` | Point cloud without noise, Z = height above ground, attribute `treeID` (0 = no tree) | optional; one file per chunk when chunks are used |
 
-Existing files with these names in the output folder are replaced. If one of them is still
-loaded in QGIS, the run stops with a message; remove the layer or choose another folder.
+- `treeID` is the same in all outputs.
+- The two GeoPackages and the kept rasters are loaded into QGIS. The normalized point clouds are
+  not, because QGIS indexes them when loading.
+- Existing files with these names are replaced. If one of them is still loaded in QGIS, the run
+  stops with a message; remove the layer or choose another folder.
 
 Notes:
-- Processing can't be canceled while lasR is running. Progress is reported per input file.
-- lasR's own data structures are in-memory: a single very large file needs a lot of RAM. Split it
-  into tiles first.
+- Processing can't be canceled while lasR is running. Progress is reported per file or chunk.
+- lasR's data structures are in-memory: for a very large file, set a chunk size.
 
 ## Development
 
 ```
 als_trees_segmentation/          the plugin (copy or link into <profile>/python/plugins/)
   algorithm.py                   Processing algorithm (parameters, outputs, styling)
-  segmentation.py                lasR pipeline, independent of the GUI
+  segmentation.py                lasR pipeline and vector outputs, independent of the GUI
   pylasr_installer.py            download, verification and loading of pylasr
   plugin.py, provider.py         QGIS plugin and Processing provider
 tests/test_algorithm.py          headless tests in QGIS's Python
@@ -105,8 +120,9 @@ scripts/package.py               builds dist/als_trees_segmentation-<version>.zi
 ```
 
 The tests use lasR's example data, e.g. from the `lasR` submodule of
-[pylasr-windows-wheels](https://github.com/hajofuchs/pylasr-windows-wheels). They install
-pylasr from the release into a temporary folder, not into your profile:
+[pylasr-windows-wheels](https://github.com/hajofuchs/pylasr-windows-wheels). They install pylasr
+into a temporary folder, not into your profile. By default they use the pinned release; set
+`ALS_TEST_WHEEL=<path to wheel>` to test an unreleased build.
 
 ```bat
 C:\OSGeo4W\bin\python-qgis-ltr.bat tests\test_algorithm.py <path>\pylasr-windows-wheels\lasR\inst\extdata
@@ -114,16 +130,10 @@ scripts\gui_check.bat C:\OSGeo4W <path>\pylasr-windows-wheels\lasR\inst\extdata
 python scripts\package.py
 ```
 
-- **`test_algorithm.py`** checks:
-  - one file, several tiles, and runs without CSF / pit fill;
-  - that every point's `treeID` matches a crown;
-  - band names and CRS;
-  - the error message when an output is still loaded in QGIS.
-- **`gui_check.bat`** uses a temporary QGIS profile. It loads the plugin, installs pylasr, opens
-  the dialog, runs the algorithm with results loaded into the map, and exits QGIS normally.
-
-**Updating pylasr:** change `MANIFEST_URL` in `pylasr_installer.py` to the new release, run the
-tests, and raise `version` in `metadata.txt`.
+**Updating pylasr:**
+1. Change `MANIFEST_URL` (and `MINIMUM_VERSION` if needed) in `pylasr_installer.py`.
+2. Run the tests.
+3. Raise `version` in `metadata.txt`.
 
 ## License
 

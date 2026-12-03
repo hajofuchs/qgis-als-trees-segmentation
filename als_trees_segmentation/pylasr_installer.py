@@ -20,7 +20,9 @@ from qgis.PyQt.QtCore import QUrl
 from qgis.PyQt.QtNetwork import QNetworkRequest
 
 # Pinned release: plugin and pylasr versions are tested together
-MANIFEST_URL = "https://github.com/hajofuchs/pylasr-windows-wheels/releases/download/lasR-0.22.0/manifest.json"
+MANIFEST_URL = "https://github.com/hajofuchs/pylasr-windows-wheels/releases/download/lasR-0.22.0-2/manifest.json"
+# Oldest usable build: consistent tree IDs across chunks/tiles, IDs starting at 1
+MINIMUM_VERSION = (0, 22, 0, 2)
 REPOSITORY_URL = "https://github.com/hajofuchs/pylasr-windows-wheels"
 VC_REDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
 PREFIX = "pylasr-"
@@ -35,9 +37,11 @@ def dependencies_dir():
 
 
 def _version_key(folder):
-    """'pylasr-0.22.0+gdal313' -> (0, 22, 0); unparsable names sort first."""
-    match = re.match(re.escape(PREFIX) + r"(\d+(?:\.\d+)*)", folder)
-    return tuple(int(x) for x in match.group(1).split(".")) if match else ()
+    """'pylasr-0.22.0+gdal313.2' -> (0, 22, 0, 2); build number 1 if absent; unparsable names sort first."""
+    match = re.match(re.escape(PREFIX) + r"(\d+(?:\.\d+)*)(?:\+gdal\d+(?:\.(\d+))?)?$", folder)
+    if not match:
+        return ()
+    return tuple(int(x) for x in match.group(1).split(".")) + (int(match.group(2) or 1),)
 
 
 def installed_versions():
@@ -71,18 +75,33 @@ def _import_from(folder):
     return pylasr
 
 
+def is_supported(version):
+    """True for a pylasr version string ('0.22.0+gdal313.2') at least MINIMUM_VERSION."""
+    return _version_key(PREFIX + version) >= MINIMUM_VERSION
+
+
+def _check(module):
+    if not is_supported(module.__version__):
+        raise PylasrInstallError(
+            f"pylasr {module.__version__} is too old for this plugin. Update it with Plugins > "
+            "ALS Trees Segmentation > Install / update pylasr and restart QGIS.")
+    return module
+
+
 def load_pylasr():
-    """Returns the pylasr module if it is importable or installed, otherwise None. No download."""
-    try:
+    """Returns the pylasr module if a supported version is loaded or installed, otherwise None.
+    No download. Raises PylasrInstallError if an unsupported version is already loaded."""
+    if "pylasr" in sys.modules:
+        return _check(sys.modules["pylasr"])
+    versions = [v for v in installed_versions() if _version_key(v) >= MINIMUM_VERSION]
+    if versions:
+        _remove_outdated(keep=versions[0])
+        return _import_from(versions[0])
+    try:  # e.g. installed by other means
         import pylasr
-        return pylasr
     except ImportError:
-        pass
-    versions = installed_versions()
-    if not versions:
         return None
-    _remove_outdated(keep=versions[0])
-    return _import_from(versions[0])
+    return _check(pylasr)
 
 
 def _download(url):

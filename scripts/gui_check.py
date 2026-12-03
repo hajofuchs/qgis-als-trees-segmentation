@@ -4,7 +4,8 @@ screenshots to docs/. Started by scripts/gui_check.bat with a temporary QGIS pro
   qgis-ltr.bat --profiles-path <tmp> --nologo --noplugins --code scripts\\gui_check.py
 
 Paths come from environment variables because QGIS runs this file without arguments:
-ALS_REPO (repository), ALS_EXTDATA (lasR example data), ALS_OUT (output folder), ALS_LOG (log file).
+ALS_REPO (repository), ALS_EXTDATA (lasR example data), ALS_OUT (output folder), ALS_LOG (log file),
+optionally ALS_TEST_WHEEL (local pylasr wheel instead of the pinned release).
 """
 
 import os
@@ -53,25 +54,48 @@ def step_load_plugin():
 
 def step_install():
     from als_trees_segmentation import pylasr_installer as inst
-    wheel = inst.select_wheel(inst.fetch_manifest())
+    wheel_file = os.environ.get("ALS_TEST_WHEEL")
+    if wheel_file:  # unreleased build: same install path, file:// URL
+        import json
+        from pathlib import Path
+        with open(wheel_file + ".json", encoding="utf-8") as f:
+            wheel = json.load(f)
+        wheel["url"] = Path(wheel_file).resolve().as_uri()
+    else:
+        wheel = inst.select_wheel(inst.fetch_manifest())
     module, restart = inst.activate(inst.install(wheel))
     log(f"pylasr {module.__version__} from {os.path.dirname(module.__file__)} restart={restart}")
     iface.messageBar().clearWidgets()
 
 
 def params():
-    return {"INPUT_FILES": [os.path.join(os.environ["ALS_EXTDATA"], "MixedConifer.las")],
-            "OUTPUT_FOLDER": os.environ["ALS_OUT"]}
+    return {"INPUT_FOLDER": state["input"], "OUTPUT_FOLDER": os.environ["ALS_OUT"]}
+
+
+def step_input():
+    """LAZ copy of lasR's example data as input folder."""
+    import pylasr
+    folder = os.path.join(os.path.dirname(os.environ["ALS_OUT"]), "input")
+    os.makedirs(folder, exist_ok=True)
+    p = pylasr.write_las(os.path.join(folder, "*.laz"))
+    p.set_verbose(False)
+    p.execute([os.path.join(os.environ["ALS_EXTDATA"], "MixedConifer.las")])
+    state["input"] = folder
 
 
 def step_dialog():
     import processing
     dlg = processing.createAlgorithmDialog("alstreessegmentation:treesegmentation", params())
-    dlg.resize(1000, 900)
+    dlg.resize(1000, 1350)
     dlg.show()
     wait_events(1500)
     dlg.grab().save(os.path.join(DOCS, "dialog.png"))
-    log("dialog screenshot saved")
+    from qgis.PyQt.QtWidgets import QScrollArea
+    for area in dlg.findChildren(QScrollArea):
+        area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+    wait_events(500)
+    dlg.grab().save(os.path.join(DOCS, "dialog_outputs.png"))
+    log("dialog screenshots saved")
     dlg.close()
 
 
@@ -79,6 +103,7 @@ def step_run():
     import processing
     result = processing.runAndLoadResults("alstreessegmentation:treesegmentation", params())
     log(f"result keys: {sorted(result)}")
+    log(f"output folder: {sorted(os.listdir(os.environ['ALS_OUT']))}")
     names = sorted(f"{layer.name()} ({type(layer.renderer()).__name__})"
                    for layer in QgsProject.instance().mapLayers().values())
     log(f"project layers: {names}")
@@ -95,6 +120,7 @@ def run():
         os.makedirs(DOCS, exist_ok=True)
         step_load_plugin()
         step_install()
+        step_input()
         step_dialog()
         step_run()
         log("EXIT 0")
