@@ -1,0 +1,26 @@
+[general]
+name=ALS Trees Segmentation
+qgisMinimumVersion=3.34
+description=Individual tree segmentation of airborne laser scanning (ALS) point clouds with lasR
+version=0.1.0
+author=hajofuchs
+email=hajofuchs@users.noreply.github.com
+
+about=Processing algorithm that segments individual trees in ALS point clouds (LAS/LAZ) with lasR (pylasr):
+    ground classification (CSF), height normalisation, canopy height model, pit filling,
+    tree tops (local maxima) and crowns (region growing).
+    Outputs: tree tops (GeoPackage), crowns raster (GeoTIFF), canopy height model and point clouds with a treeID attribute (LAZ).
+    Windows only: on first use the plugin downloads the matching pylasr wheel from https://github.com/hajofuchs/pylasr-windows-wheels (about 1 MB, after confirmation).
+    Requires the Microsoft Visual C++ runtime (shipped with the OSGeo4W/QGIS installers).
+
+tracker=https://github.com/hajofuchs/qgis-als-trees-segmentation/issues
+repository=https://github.com/hajofuchs/qgis-als-trees-segmentation
+homepage=https://github.com/hajofuchs/qgis-als-trees-segmentation
+
+hasProcessingProvider=yes
+tags=lidar,als,point cloud,forestry,tree,segmentation,canopy height model,lasR
+category=Analysis
+icon=icon.svg
+experimental=True
+deprecated=False
+supportsQt6=yes
