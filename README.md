@@ -60,21 +60,21 @@ and the graphical modeler work as for any Processing algorithm.
 | Parameter | Default | Meaning |
 |---|---|---|
 | Input folder with LAZ / COPC files | – | All `.laz` and `.copc.laz` files in the folder (not recursive), processed as one data set: adjacent tiles, same CRS |
-| Classify and remove noise | yes | Isolated voxel filter. Advanced: voxel size 5 m, minimum 6 points |
-| Classify ground with CSF | yes | Turn off if the files already contain ground points (class 2) |
+| Classify and remove noise | no | Isolated voxel filter. Advanced: voxel size 5 m, minimum 6 points |
+| Classify ground with CSF | no | Turn on if the files don't contain ground points (class 2) |
 | Ground decimation (m) | 0.5 | Keeps one ground point per cell for a smaller TIN; 0 = all ground points |
 | DTM resolution (m) | 1.0 | Only used if the DTM is kept |
 | CHM resolution (m) | 0.5 | Cell size of the CHM and crowns |
 | CHM enhancement: pit filling | yes | St-Onge (2008) |
-| CHM smoothing window (m) | 1.0 | Diameter of the mean filter; 0 = off |
-| Tree tops: window size (m) | 5 | Diameter of the moving window; smaller values find more and smaller trees |
+| CHM smoothing window (m) | 1.5 | Diameter of the mean filter; 0 = off |
+| Tree tops: window size (m) | 3 | Diameter of the moving window; smaller values find more and smaller trees |
 | Tree tops: minimum height (m) | 2 | Lowest tree top |
 | Region growing: th_tree (m) | 2 | Minimum height of crown cells |
 | Region growing: th_seed | 0.45 | A cell joins a crown if its height > th_seed × tree top height |
 | Region growing: th_cr | 0.55 | … and > th_cr × mean height of the crown |
 | Region growing: max crown width (m) | 20 | Maximum crown diameter |
-| Number of threads | half of the CPU cores | See below |
-| Chunk size (m) | 0 | 0 = whole files; > 0 cuts the data into square chunks |
+| Number of threads | 1 | See below |
+| Chunk size (m) | 250 | 0 = whole files; > 0 cuts the data into square chunks |
 | Output folder | temporary | Tree tops and crowns |
 | Keep CHM / DTM / enhanced CHM / normalized point cloud | no | Intermediate products, otherwise deleted |
 | Folder for intermediate products | output folder | Where kept intermediate products are written |
@@ -87,17 +87,27 @@ and the graphical modeler work as for any Processing algorithm.
 
 ### Outputs
 
+Every output is written per input file and named after it: `<name>` is the input file name without
+`.las` / `.laz` (`tile_1.laz` → `tile_1`, `tile_1.copc.laz` → `tile_1.copc`). Several input files
+therefore don't overwrite each other's results.
+
 | File | Content | Default |
 |---|---|---|
-| `tree_tops.gpkg` | Points; `treeID`, `Z` = tree height (m) | always |
-| `crowns.gpkg` | Polygons; `treeID`, `Z` = tree height (m), `area_m2` | always |
-| `chm.tif` | Canopy height model | optional |
-| `dtm.tif` | Digital terrain model | optional |
-| `echm.tif` | Enhanced CHM used for the detection (pit filled and/or smoothed) | optional |
-| `<input>_normalized.laz` | Point cloud without noise, Z = height above ground, attribute `treeID` (0 = no tree) | optional; one file per chunk when chunks are used |
+| `<name>_tree_tops.gpkg` | Points; `treeID`, `height` = tree height (m) | always |
+| `<name>_crowns.gpkg` | Polygons; `treeID`, `height` = tree height (m), `area_m2` | always |
+| `<name>_chm.tif` | Canopy height model | optional |
+| `<name>_dtm.tif` | Digital terrain model | optional |
+| `<name>_echm.tif` | Enhanced CHM used for the detection (pit filled and/or smoothed) | optional |
+| `<name>_normalized.laz` | Point cloud without noise, Z = height above ground, attribute `treeID` (0 = no tree) | optional |
 
-- `treeID` is the same in all outputs.
-- The two GeoPackages and the kept rasters are loaded into QGIS. The normalized point clouds are
+- All files are still processed as one data set, with buffers across tile borders. `treeID` is the
+  same in all outputs.
+- A tree and its whole crown are written to the outputs of the file containing the tree top.
+  Rasters are clipped to the extent of their input file.
+- With chunks, the points of the normalized point clouds are assigned by the extent of the input
+  files (a point on a border shared by two tiles goes to one of them).
+- Two input files that would get the same `<name>` (e.g. `tile.las` and `tile.laz`) are rejected.
+- The GeoPackages and the kept rasters are loaded into QGIS. The normalized point clouds are
   not, because QGIS indexes them when loading.
 - Existing files with these names are replaced. If one of them is still loaded in QGIS, the run
   stops with a message; remove the layer or choose another folder.

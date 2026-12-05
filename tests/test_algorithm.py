@@ -29,6 +29,7 @@ Processing.initialize()
 
 from als_trees_segmentation import pylasr_installer  # noqa: E402
 from als_trees_segmentation.provider import AlsTreesSegmentationProvider  # noqa: E402
+from als_trees_segmentation.segmentation import SegmentationParameters, extent_filters, read_las_header  # noqa: E402
 
 ALG = "alstreessegmentation:treesegmentation"
 TMP = tempfile.mkdtemp(prefix="als_trees_test_")
@@ -111,24 +112,40 @@ def main(extdata):
     alg = QgsApplication.processingRegistry().algorithmById(ALG)
     empty = os.path.join(TMP, "empty")
     os.makedirs(empty)
-    shutil.copy(os.path.join(extdata, "Example.las"), empty)
+    shutil.copy(os.path.join(extdata, "Example.pcd"), empty)
     ok, msg = alg.checkParameterValues({"INPUT_FOLDER": empty, "OUTPUT_FOLDER": TMP}, QgsProcessingContext())
-    check("rejects folder without LAZ", not ok, msg)
+    check("rejects folder without LAS/LAZ", not ok, msg)
+    nocrs = os.path.join(TMP, "nocrs")
+    os.makedirs(nocrs)
+    shutil.copy(os.path.join(extdata, "nocrs.las"), nocrs)
+    ok, msg = alg.checkParameterValues({"INPUT_FOLDER": nocrs, "OUTPUT_FOLDER": TMP}, QgsProcessingContext())
+    check("rejects file without projected CRS", not ok and "nocrs.las" in msg, msg)
 
-    # --- 1: defaults -> only the two GeoPackages
+    # --- GUI defaults are the defaults of SegmentationParameters
+    from dataclasses import fields as dataclass_fields
+    defaults = SegmentationParameters()
+    differing = {f.name: (alg.parameterDefinition(f.name.upper()).defaultValue(), getattr(defaults, f.name))
+                 for f in dataclass_fields(SegmentationParameters)
+                 if alg.parameterDefinition(f.name.upper()).defaultValue() != getattr(defaults, f.name)}
+    check("GUI defaults = SegmentationParameters defaults", not differing, differing)
+
+    # --- 1: defaults -> only the two GeoPackages, named after the input file
     out1 = os.path.join(TMP, "out1")
     res = run({"INPUT_FOLDER": single, "OUTPUT_FOLDER": out1})
-    check("default output: only tree_tops.gpkg and crowns.gpkg", files_in(out1) == ["crowns.gpkg", "tree_tops.gpkg"],
-          files_in(out1))
+    check("default output: only <name>_tree_tops.gpkg and <name>_crowns.gpkg",
+          files_in(out1) == ["MixedConifer_crowns.gpkg", "MixedConifer_tree_tops.gpkg"], files_in(out1))
     check("no intermediate outputs returned", not (res["CHM"] or res["DTM"] or res["ECHM"] or res["NORMALIZED"]))
-    wkb, fields, tops = features(res["TREE_TOPS"])
-    zs = [r["Z"] for _, r in tops]
-    check("tree tops: points with treeID and Z", QgsWkbTypes.geometryType(wkb) == QgsWkbTypes.PointGeometry and {"treeID", "Z"} <= set(fields), (wkb, fields))
+    wkb, fields, tops = features(res["TREE_TOPS"][0])
+    zs = [r["height"] for _, r in tops]
+    check("tree tops: points with treeID and height", QgsWkbTypes.geometryType(wkb) == QgsWkbTypes.PointGeometry and {"treeID", "height"} <= set(fields), (wkb, fields))
     check("tree tops: count and heights", len(tops) > 100 and min(zs) >= 2 and max(zs) < 45,
-          f"{len(tops)} tops, Z {min(zs):.1f}..{max(zs):.1f} m")
-    wkb, fields, crowns = features(res["CROWNS"])
-    check("crowns: polygons with treeID, Z, area_m2", QgsWkbTypes.geometryType(wkb) == QgsWkbTypes.PolygonGeometry and
-          {"treeID", "Z", "area_m2"} <= set(fields), (wkb, fields))
+          f"{len(tops)} tops, height {min(zs):.1f}..{max(zs):.1f} m")
+    wkb, fields, crowns = features(res["CROWNS"][0])
+    check("crowns: polygons with treeID, height, area_m2", QgsWkbTypes.geometryType(wkb) == QgsWkbTypes.PolygonGeometry and
+          {"treeID", "height", "area_m2"} <= set(fields), (wkb, fields))
+    check("crowns: height of the tree top", all(r["height"] and r["height"] >= 2 for _, r in crowns))
+    check("height rounded to 0.1 m in tree tops and crowns",
+          all(abs(r["height"] * 10 - round(r["height"] * 10)) < 1e-9 for _, r in tops + crowns))
     crown_ids = [r["treeID"] for _, r in crowns]
     top_ids = {r["treeID"] for _, r in tops if r["treeID"]}
     check("crowns: one feature per tree, all with a tree top", len(crown_ids) == len(set(crown_ids))
@@ -136,7 +153,9 @@ def main(extdata):
           f"{len(crowns)} crowns, {len(tops)} tops")
     check("tree IDs start at 1, all tops have an ID", min(top_ids) >= 1 and len(top_ids) == len(tops),
           f"min {min(top_ids)}")
-    check("crowns: areas plausible", all(1 <= r["area_m2"] < 1300 for _, r in crowns),
+    cell_area = SegmentationParameters().chm_resolution ** 2
+    check("crowns: areas plausible (at least one CHM cell)",
+          all(cell_area - 1e-6 <= r["area_m2"] < 1300 for _, r in crowns),
           f"{min(r['area_m2'] for _, r in crowns):.1f}..{max(r['area_m2'] for _, r in crowns):.1f} m2")
     tops_inside = sum(1 for g, r in tops if r["treeID"] and any(
         cr["treeID"] == r["treeID"] and cg.contains(g) for cg, cr in crowns))
@@ -145,17 +164,19 @@ def main(extdata):
     # --- 2: all intermediates in a separate folder
     out2 = os.path.join(TMP, "out2")
     inter = os.path.join(TMP, "intermediate")
-    res2 = run({"INPUT_FOLDER": single, "OUTPUT_FOLDER": out2, "INTERMEDIATE_FOLDER": inter,
+    res2 = run({"INPUT_FOLDER": single, "OUTPUT_FOLDER": out2, "INTERMEDIATE_FOLDER": inter, "REMOVE_NOISE": True,
                 "KEEP_CHM": True, "KEEP_DTM": True, "KEEP_ECHM": True, "KEEP_NORMALIZED": True})
-    check("vectors in output folder", files_in(out2) == ["crowns.gpkg", "tree_tops.gpkg"], files_in(out2))
+    check("vectors in output folder", files_in(out2) == ["MixedConifer_crowns.gpkg", "MixedConifer_tree_tops.gpkg"],
+          files_in(out2))
     check("intermediates in their folder", files_in(inter) ==
-          ["MixedConifer_normalized.laz", "chm.tif", "dtm.tif", "echm.tif"], files_in(inter))
+          ["MixedConifer_chm.tif", "MixedConifer_dtm.tif", "MixedConifer_echm.tif", "MixedConifer_normalized.laz"],
+          files_in(inter))
     norm = res2["NORMALIZED"]
     check("normalized LAZ: no noise points", count_points(pylasr, norm, "Classification %in% 7 18") == 0)
     check("normalized LAZ: Z is height above ground", count_points(pylasr, norm, "Z < -1") == 0
           and count_points(pylasr, norm, "Classification == 2", "Z > 0.5") < 0.01 * count_points(pylasr, norm, "Classification == 2"))
     ids = raster_ids(pylasr, norm[0], TMP)
-    _, _, crowns2 = features(res2["CROWNS"])
+    _, _, crowns2 = features(res2["CROWNS"][0])
     check("normalized LAZ: treeIDs of the crowns", len(ids) > 100 and ids <= {r["treeID"] for _, r in crowns2},
           f"{len(ids)} IDs")
 
@@ -169,7 +190,7 @@ def main(extdata):
     check("ground decimation thins only ground", gb < ga and pa - pb >= ga - gb, f"ground {ga} -> {gb}, all {pa} -> {pb}")
 
     # --- 4: rerun while a result is open in QGIS -> clear message
-    layer = QgsVectorLayer(res["TREE_TOPS"], "open", "ogr")
+    layer = QgsVectorLayer(res["TREE_TOPS"][0], "open", "ogr")
     try:
         run({"INPUT_FOLDER": single, "OUTPUT_FOLDER": out1})
         check("open output reported", False, "no error")
@@ -184,16 +205,17 @@ def main(extdata):
     shutil.copy(norm[0], classified)
     res5 = run({"INPUT_FOLDER": classified, "OUTPUT_FOLDER": out5, "CLASSIFY_GROUND": False, "PIT_FILL": False,
                 "SMOOTH": 0, "KEEP_ECHM": True})
-    n5 = len(features(res5["TREE_TOPS"])[2])
+    n5 = len(features(res5["TREE_TOPS"][0])[2])
     check("without enhancement: more tree tops, no eCHM", n5 > len(tops) and not res5["ECHM"],
           f"{n5} vs {len(tops)} tops")
 
     # --- 6: chunks and tiles give the same trees
+    tile_stems = sorted(os.path.splitext(n)[0] for n in files_in(tiles))
     for name, params in (("chunks of 40 m", {"INPUT_FOLDER": single, "CHUNK": 40, "THREADS": 2}),
                          ("tiles", {"INPUT_FOLDER": tiles, "THREADS": 2})):
         r = run(dict(params, OUTPUT_FOLDER=os.path.join(TMP, name.replace(" ", "_"))))
-        _, _, t = features(r["TREE_TOPS"])
-        _, _, c = features(r["CROWNS"])
+        t = [row for path in r["TREE_TOPS"] for row in features(path)[2]]
+        c = [row for path in r["CROWNS"] for row in features(path)[2]]
         ids_c = [x["treeID"] for _, x in c]
         ids_t = {x["treeID"] for _, x in t}
         check(f"{name}: same trees as one file, every crown has its tree top",
@@ -201,6 +223,29 @@ def main(extdata):
               and len(ids_c) == len(set(ids_c)) and set(ids_c) <= ids_t,
               f"{len(t)} tops, {len(c)} crowns, {len(set(ids_c) - ids_t)} crowns without top "
               f"(one file: {len(tops)} tops, {len(crowns)} crowns)")
+
+    # --- 7: several input files -> outputs per input file, named after it; chunks give the same
+    tile_files = [os.path.join(tiles, n) for n in files_in(tiles) if n.endswith(".laz")]
+    selected = sum(count_points(pylasr, tile_files, *f)
+                   for f in extent_filters([read_las_header(p) for p in tile_files]))
+    check("extent filters select every point exactly once (tiles share border points)",
+          selected == count_points(pylasr, tile_files), f"{selected} of {count_points(pylasr, tile_files)}")
+    counts = {}
+    for name, chunk in (("tiles per file", 0), ("tiles per file with chunks", 30)):
+        out7 = os.path.join(TMP, name.replace(" ", "_"))
+        run({"INPUT_FOLDER": tiles, "OUTPUT_FOLDER": out7, "THREADS": 2, "CHUNK": chunk, "KEEP_CHM": True,
+             "KEEP_DTM": True, "KEEP_ECHM": True, "KEEP_NORMALIZED": True})
+        expected = sorted(f"{s}_{suffix}" for s in tile_stems for suffix in (
+            "tree_tops.gpkg", "crowns.gpkg", "chm.tif", "dtm.tif", "echm.tif", "normalized.laz"))
+        check(f"{name}: one set of outputs per input file", files_in(out7) == expected, files_in(out7))
+        for stem in tile_stems:
+            norm_points = count_points(pylasr, [os.path.join(out7, f"{stem}_normalized.laz")])
+            in_points = count_points(pylasr, [os.path.join(tiles, f"{stem}.laz")])
+            counts.setdefault(stem, norm_points)
+            # Normalization at chunk borders and border points of neighbouring tiles differ slightly
+            check(f"{name}: {stem}_normalized.laz has the points of {stem}",
+                  0.9 * in_points < norm_points <= in_points + 50 and abs(counts[stem] - norm_points) <= 50,
+                  f"{norm_points} points, input {in_points}, without chunks {counts[stem]}")
 
 
 if __name__ == "__main__":

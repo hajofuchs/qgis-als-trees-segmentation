@@ -2,15 +2,30 @@
 name=ALS Trees Segmentation
 qgisMinimumVersion=3.34
 description=Individual tree segmentation of airborne laser scanning (ALS) point clouds with lasR
-version=0.2.0
-author=hajofuchs
-email=hajofuchs@users.noreply.github.com
+version=0.3.0
+author=Hans Fuchs
+email=hajo.fuchs@web.de
 
-about=Processing algorithm that segments individual trees in ALS point clouds (folder of LAZ / COPC files) with lasR (pylasr):
+about=Processing algorithm that segments individual trees in ALS point clouds (folder of LAS / LAZ / COPC files with a projected CRS) with lasR (pylasr):
     noise removal, ground classification (CSF), ground decimation, DTM, normalisation, canopy height model,
     pit filling (St-Onge 2008), smoothing, tree tops and crowns (region growing, Dalponte & Coomes 2016).
-    Outputs: tree tops (points) and crowns (polygons) as GeoPackages with tree ID and height; optionally CHM, DTM,
-    enhanced CHM and normalised point clouds.
+    Outputs per input file, named after it: tree tops (points) and crowns (polygons) as GeoPackages with tree ID and
+    height; optionally CHM, DTM, enhanced CHM and normalised point clouds.
+    Windows only: on first use the plugin downloads the matching pylasr wheel from https://github.com/hajofuchs/pylasr-windows-wheels (about 1 MB, after confirmation).
+    Requires the Microsoft Visual C++ runtime (shipped with the OSGeo4W/QGIS installers).
+
+changelog=0.3.0
+    - All outputs are written per input file and named after it (<name>_tree_tops.gpkg, <name>_crowns.gpkg,
+      <name>_chm.tif, <name>_dtm.tif, <name>_echm.tif, <name>_normalized.laz); several input files no longer
+      share or overwrite outputs. With chunks, one normalized point cloud per input file instead of per chunk.
+    - Input files without a projected coordinate reference system are rejected with a request to assign one.
+    - LAS files are accepted as input.
+    - GUI defaults are taken from SegmentationParameters: noise removal and CSF off, DTM 1 m, CHM 0.5 m,
+      smoothing 1.5 m, tree top window 3 m, 1 thread, chunk size 250 m.
+    - Tree height attribute is "height" in tree tops and crowns, rounded to 0.1 m (crowns had no height before).
+    - Help restructured: input requirements and processing steps as lists.
+    0.2.0
+    - Workflow with noise removal, ground decimation, DTM, normalisation, CHM enhancement and smoothing.
     Windows only: on first use the plugin downloads the matching pylasr wheel from https://github.com/hajofuchs/pylasr-windows-wheels (about 1 MB, after confirmation).
     Requires the Microsoft Visual C++ runtime (shipped with the OSGeo4W/QGIS installers).
 

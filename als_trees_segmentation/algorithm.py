@@ -4,13 +4,12 @@ from qgis.core import (
     Qgis,
     QgsFillSymbol,
     QgsMarkerSymbol,
+    QgsPointCloudLayer,
     QgsProcessingAlgorithm,
     QgsProcessingContext,
     QgsProcessingException,
     QgsProcessingLayerPostProcessorInterface,
     QgsProcessingOutputMultipleLayers,
-    QgsProcessingOutputRasterLayer,
-    QgsProcessingOutputVectorLayer,
     QgsProcessingParameterBoolean,
     QgsProcessingParameterDefinition,
     QgsProcessingParameterFile,
@@ -21,7 +20,7 @@ from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
 from . import pylasr_installer
-from .segmentation import SegmentationParameters, collect_input_files, run_segmentation
+from .segmentation import SegmentationParameters, collect_input_files, duplicate_stems, run_segmentation
 
 # Enum names moved to Qgis.* in QGIS 3.36; keep older versions working
 try:
@@ -63,6 +62,33 @@ def crown_symbol():
 def top_symbol():
     return QgsMarkerSymbol.createSimple(
         {"name": "circle", "color": "229,57,53,255", "outline_color": "255,255,255,255", "size": "1.8"})
+
+
+def point_cloud_crs(path):
+    """CRS from the file header (invalid CRS if unknown); no index or statistics are built."""
+    options = QgsPointCloudLayer.LayerOptions()
+    options.skipIndexGeneration = True
+    options.skipStatisticsCalculation = True
+    provider = "copc" if path.lower().endswith(".copc.laz") else "pdal"
+    layer = QgsPointCloudLayer(path, os.path.basename(path), provider, options)
+    if not layer.isValid():
+        return None
+    return layer.crs()
+
+
+def files_without_projected_crs(files):
+    """(file name, reason) for every file whose CRS is missing or not projected."""
+    problems = []
+    for path in files:
+        crs = point_cloud_crs(path)
+        name = os.path.basename(path)
+        if crs is None:
+            problems.append((name, tr("file could not be read")))
+        elif not crs.isValid():
+            problems.append((name, tr("no coordinate reference system")))
+        elif crs.isGeographic():
+            problems.append((name, tr("geographic CRS {}").format(crs.authid() or crs.description())))
+    return problems
 
 
 def number_parameter(name, description, number_type, decimals=2, advanced=False, **kwargs):
@@ -128,96 +154,128 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
     def shortHelpString(self):
         return tr(
             "Segments individual trees in airborne laser scanning point clouds with lasR.<br><br>"
-            "<b>Workflow</b>: classify and remove noise (isolated voxel filter) &rarr; classify ground (CSF, "
-            "optional) &rarr; decimate the ground points &rarr; triangulate the ground (TIN) &rarr; DTM "
-            "&rarr; normalize the point cloud &rarr; CHM (highest point per cell) &rarr; CHM enhancement by pit "
-            "filling (St-Onge 2008) &rarr; smoothing &rarr; tree tops (local maxima) &rarr; crowns (region "
-            "growing, Dalponte &amp; Coomes 2016).<br><br>"
-            "<b>Input</b>: a folder with one or more <tt>.laz</tt> / <tt>.copc.laz</tt> files, processed as one "
-            "data set (adjacent tiles, same CRS). Without CSF the files must contain ground points (class 2).<br><br>"
-            "<b>Outputs</b> in the output folder: <tt>tree_tops.gpkg</tt> (points; <tt>treeID</tt>, "
-            "<tt>Z</tt> = tree height in m) and <tt>crowns.gpkg</tt> (polygons; <tt>treeID</tt>, <tt>Z</tt>, "
-            "<tt>area_m2</tt>).<br>"
-            "Intermediate products are deleted unless selected: <tt>chm.tif</tt>, <tt>dtm.tif</tt>, "
-            "<tt>echm.tif</tt> (enhanced CHM used for the detection) and <tt>&lt;input&gt;_normalized.laz</tt> "
-            "(Z = height above ground, attribute <tt>treeID</tt>). They are written to the folder for intermediate "
-            "products, or to the output folder if none is set. Existing files with these names are replaced.<br><br>"
-            "<b>Tree tops</b>: <i>window size</i> = diameter of the moving window (m); a tree top is the highest "
-            "cell in the window and at least <i>minimum height</i> high.<br>"
-            "<b>Region growing</b>: a cell joins a crown if it is higher than <i>th_tree</i> (m), than "
-            "<i>th_seed</i> &times; tree top height and than <i>th_cr</i> &times; mean crown height; "
-            "<i>max crown width</i> limits the crown diameter (m).<br><br>"
+            "<b>Input requirements</b>"
+            "<ul>"
+            "<li>A folder with one or more <tt>.las</tt>, <tt>.laz</tt> or <tt>.copc.laz</tt> files (not "
+            "recursive). All files are processed as one data set: adjacent tiles with the same CRS.</li>"
+            "<li>Each file must have a <b>projected coordinate reference system</b> (units in meters). Files "
+            "without CRS or with a geographic CRS (e.g. EPSG:4326) are rejected: assign a projected CRS first.</li>"
+            "<li>Without CSF ground classification, the files must contain ground points (class 2).</li>"
+            "<li>Two files must not differ only in the extension (e.g. <tt>tile.las</tt> and <tt>tile.laz</tt>), "
+            "because their outputs would get the same names.</li>"
+            "</ul>"
+            "<b>Processing steps</b>"
+            "<ul>"
+            "<li>Classify and remove noise (isolated voxel filter; optional)</li>"
+            "<li>Classify ground (cloth simulation filtering, CSF; optional)</li>"
+            "<li>Decimate the ground points (one point per cell; optional)</li>"
+            "<li>Triangulate the ground points (TIN) &rarr; DTM</li>"
+            "<li>Normalize the point cloud (Z = height above ground)</li>"
+            "<li>CHM: highest point per cell</li>"
+            "<li>CHM enhancement: pit filling (St-Onge 2008; optional) and smoothing (mean filter; optional)</li>"
+            "<li>Tree tops: local maxima of the enhanced CHM. <i>Window size</i> = diameter of the moving "
+            "window (m); a tree top is the highest cell in the window and at least <i>minimum height</i> high.</li>"
+            "<li>Crowns: region growing (Dalponte &amp; Coomes 2016). A cell joins a crown if it is higher than "
+            "<i>th_tree</i> (m), than <i>th_seed</i> &times; tree top height and than <i>th_cr</i> &times; mean "
+            "crown height; <i>max crown width</i> limits the crown diameter (m).</li>"
+            "<li>Vectorize tree tops and crowns, write all outputs per input file</li>"
+            "</ul>"
+            "<b>Outputs</b>: every output is named after its input file (file name without <tt>.las</tt> / "
+            "<tt>.laz</tt>, e.g. <tt>tile.copc.laz</tt> &rarr; <tt>tile.copc</tt>), so several input files do not "
+            "overwrite each other."
+            "<ul>"
+            "<li>Output folder: <tt>&lt;name&gt;_tree_tops.gpkg</tt> (points; <tt>treeID</tt>, <tt>height</tt> = "
+            "tree height in m) and <tt>&lt;name&gt;_crowns.gpkg</tt> (polygons; <tt>treeID</tt>, <tt>height</tt>, "
+            "<tt>area_m2</tt>). A tree and its whole crown belong to the file containing the tree top.</li>"
+            "<li>Optional intermediate products (otherwise deleted): <tt>&lt;name&gt;_chm.tif</tt>, "
+            "<tt>&lt;name&gt;_dtm.tif</tt>, <tt>&lt;name&gt;_echm.tif</tt> (enhanced CHM used for the detection; "
+            "rasters clipped to the extent of the input file) and <tt>&lt;name&gt;_normalized.laz</tt> "
+            "(Z = height above ground, attribute <tt>treeID</tt>). Written to the folder for intermediate "
+            "products, or to the output folder if none is set.</li>"
+            "<li>Existing files with these names are replaced.</li>"
+            "</ul>"
             "<b>Threads / chunks</b>: without chunks, one file is processed with all threads and several files "
             "in parallel (one file per thread). With a <i>chunk size</i> &gt; 0 the data are cut into square "
-            "chunks of that size, processed in parallel; this lowers the memory needed for large files. "
-            "Normalized point clouds are then written per chunk.<br><br>"
+            "chunks of that size, processed in parallel; this lowers the memory needed for large files.<br><br>"
             "The processing cannot be canceled once lasR is running."
         )
 
     def initAlgorithm(self, config=None):
+        # Defaults come from SegmentationParameters, the single source for the GUI and scripts
+        default = SegmentationParameters()
         self.addParameter(QgsProcessingParameterFile(
-            self.INPUT_FOLDER, tr("Input folder with LAZ / COPC files"), behavior=FILE_FOLDER))
-
+            self.INPUT_FOLDER, tr("Input folder with LAS / LAZ / COPC files"), behavior=FILE_FOLDER))
         self.addParameter(QgsProcessingParameterBoolean(
-            self.REMOVE_NOISE, tr("Classify and remove noise"), defaultValue=True))
+            self.REMOVE_NOISE, tr("Classify and remove noise"), defaultValue=default.remove_noise))
         self.addParameter(number_parameter(
             self.NOISE_VOXEL_SIZE, tr("Noise: voxel size (m)"), NUMBER_DOUBLE, advanced=True,
-            defaultValue=5.0, minValue=0.1))
+            defaultValue=default.noise_voxel_size, minValue=0.1))
         self.addParameter(number_parameter(
             self.NOISE_MIN_POINTS, tr("Noise: minimum number of points in the neighbourhood"), NUMBER_INTEGER,
-            advanced=True, defaultValue=6, minValue=1))
+            advanced=True, defaultValue=default.noise_min_points, minValue=1))
         self.addParameter(QgsProcessingParameterBoolean(
-            self.CLASSIFY_GROUND, tr("Classify ground with CSF"), defaultValue=True))
+            self.CLASSIFY_GROUND, tr("Classify ground with CSF (cloth simulation filtering)"),
+            defaultValue=default.classify_ground))
         self.addParameter(number_parameter(
-            self.GROUND_DECIMATION, tr("Ground decimation: one point per cell of (m), 0 = off"), NUMBER_DOUBLE,
-            defaultValue=0.5, minValue=0.0))
+            self.GROUND_DECIMATION, tr("Ground decimation: one point per cell of [meters], 0 = off"), NUMBER_DOUBLE,
+            defaultValue=default.ground_decimation, minValue=0.0))
         self.addParameter(number_parameter(
-            self.DTM_RESOLUTION, tr("DTM resolution (m)"), NUMBER_DOUBLE, defaultValue=1.0, minValue=0.05))
+            self.DTM_RESOLUTION, tr("DTM resolution [meters]"), NUMBER_DOUBLE,
+            defaultValue=default.dtm_resolution, minValue=0.05))
         self.addParameter(number_parameter(
-            self.CHM_RESOLUTION, tr("CHM resolution (m)"), NUMBER_DOUBLE, defaultValue=0.5, minValue=0.05))
+            self.CHM_RESOLUTION, tr("CHM resolution [meters])"), NUMBER_DOUBLE,
+            defaultValue=default.chm_resolution, minValue=0.05))
         self.addParameter(QgsProcessingParameterBoolean(
-            self.PIT_FILL, tr("CHM enhancement: pit filling (St-Onge 2008)"), defaultValue=True))
+            self.PIT_FILL, tr("CHM enhancement: pit filling (St-Onge 2008)"), defaultValue=default.pit_fill))
         self.addParameter(number_parameter(
-            self.SMOOTH, tr("CHM smoothing window (m), 0 = off"), NUMBER_DOUBLE, defaultValue=1.0, minValue=0.0))
+            self.SMOOTH, tr("CHM smoothing window [meters], 0 = off"), NUMBER_DOUBLE,
+            defaultValue=default.smooth, minValue=0.0))
         self.addParameter(number_parameter(
-            self.WINDOW_SIZE, tr("Tree tops: window size (m)"), NUMBER_DOUBLE, defaultValue=5.0, minValue=0.1))
+            self.WINDOW_SIZE, tr("Tree tops: window size [meters]"), NUMBER_DOUBLE,
+            defaultValue=default.window_size, minValue=0.1))
         self.addParameter(number_parameter(
-            self.MIN_HEIGHT, tr("Tree tops: minimum height (m)"), NUMBER_DOUBLE, defaultValue=2.0, minValue=0.0))
+            self.MIN_HEIGHT, tr("Tree tops: minimum height [meters]"), NUMBER_DOUBLE,
+            defaultValue=default.min_height, minValue=0.0))
         self.addParameter(number_parameter(
-            self.TH_TREE, tr("Region growing: th_tree (m)"), NUMBER_DOUBLE, defaultValue=2.0, minValue=0.0))
+            self.TH_TREE, tr("Region growing: th_tree [meters]"), NUMBER_DOUBLE,
+            defaultValue=default.th_tree, minValue=0.0))
         self.addParameter(number_parameter(
-            self.TH_SEED, tr("Region growing: th_seed"), NUMBER_DOUBLE, defaultValue=0.45, minValue=0.0, maxValue=1.0))
+            self.TH_SEED, tr("Region growing: th_seed"), NUMBER_DOUBLE,
+            defaultValue=default.th_seed, minValue=0.0, maxValue=1.0))
         self.addParameter(number_parameter(
-            self.TH_CR, tr("Region growing: th_cr"), NUMBER_DOUBLE, defaultValue=0.55, minValue=0.0, maxValue=1.0))
+            self.TH_CR, tr("Region growing: th_cr"), NUMBER_DOUBLE,
+            defaultValue=default.th_cr, minValue=0.0, maxValue=1.0))
         self.addParameter(number_parameter(
-            self.MAX_CROWN_WIDTH, tr("Region growing: max crown width (m)"), NUMBER_DOUBLE,
-            defaultValue=20.0, minValue=0.1))
+            self.MAX_CROWN_WIDTH, tr("Region growing: max crown width [meters]"), NUMBER_DOUBLE,
+            defaultValue=default.max_crown_width, minValue=0.1))
         cpus = os.cpu_count() or 1
         self.addParameter(number_parameter(
             self.THREADS, tr("Number of threads"), NUMBER_INTEGER,
-            defaultValue=max(1, cpus // 2), minValue=1, maxValue=cpus))
+            defaultValue=min(default.threads, cpus), minValue=1, maxValue=cpus))
         self.addParameter(number_parameter(
-            self.CHUNK, tr("Chunk size (m), 0 = whole files"), NUMBER_DOUBLE, defaultValue=0.0, minValue=0.0))
+            self.CHUNK, tr("Chunk size [meters], 0 = whole files"), NUMBER_DOUBLE,
+            defaultValue=default.chunk, minValue=0.0))
 
         self.addParameter(QgsProcessingParameterFolderDestination(
             self.OUTPUT_FOLDER, tr("Output folder (tree tops, crowns)")))
         self.addParameter(QgsProcessingParameterBoolean(
-            self.KEEP_CHM, tr("Keep CHM (chm.tif)"), defaultValue=False))
+            self.KEEP_CHM, tr("Keep CHM (<name>_chm.tif)"), defaultValue=default.keep_chm))
         self.addParameter(QgsProcessingParameterBoolean(
-            self.KEEP_DTM, tr("Keep DTM (dtm.tif)"), defaultValue=False))
+            self.KEEP_DTM, tr("Keep DTM (<name>_dtm.tif)"), defaultValue=default.keep_dtm))
         self.addParameter(QgsProcessingParameterBoolean(
-            self.KEEP_ECHM, tr("Keep enhanced CHM (echm.tif)"), defaultValue=False))
+            self.KEEP_ECHM, tr("Keep enhanced CHM (<name>_echm.tif)"), defaultValue=default.keep_echm))
         self.addParameter(QgsProcessingParameterBoolean(
-            self.KEEP_NORMALIZED, tr("Keep normalized point cloud (*_normalized.laz)"), defaultValue=False))
+            self.KEEP_NORMALIZED, tr("Keep normalized point cloud (<name>_normalized.laz)"),
+            defaultValue=default.keep_normalized))
         self.addParameter(QgsProcessingParameterFolderDestination(
             self.INTERMEDIATE_FOLDER, tr("Folder for intermediate products (default: output folder)"),
             optional=True, createByDefault=False))
 
-        self.addOutput(QgsProcessingOutputVectorLayer(self.TREE_TOPS, tr("Tree tops")))
-        self.addOutput(QgsProcessingOutputVectorLayer(self.CROWNS, tr("Crowns")))
-        self.addOutput(QgsProcessingOutputRasterLayer(self.CHM, tr("CHM")))
-        self.addOutput(QgsProcessingOutputRasterLayer(self.DTM, tr("DTM")))
-        self.addOutput(QgsProcessingOutputRasterLayer(self.ECHM, tr("Enhanced CHM")))
+        self.addOutput(QgsProcessingOutputMultipleLayers(self.TREE_TOPS, tr("Tree tops")))
+        self.addOutput(QgsProcessingOutputMultipleLayers(self.CROWNS, tr("Crowns")))
+        self.addOutput(QgsProcessingOutputMultipleLayers(self.CHM, tr("CHM")))
+        self.addOutput(QgsProcessingOutputMultipleLayers(self.DTM, tr("DTM")))
+        self.addOutput(QgsProcessingOutputMultipleLayers(self.ECHM, tr("Enhanced CHM")))
         self.addOutput(QgsProcessingOutputMultipleLayers(self.NORMALIZED, tr("Normalized point clouds")))
 
     def checkParameterValues(self, parameters, context):
@@ -227,8 +285,20 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
         folder = self.parameterAsFile(parameters, self.INPUT_FOLDER, context)
         if not folder or not os.path.isdir(folder):
             return False, tr("Input folder does not exist: {}").format(folder)
-        if not collect_input_files(folder):
-            return False, tr("The input folder contains no .laz or .copc.laz files: {}").format(folder)
+        files = collect_input_files(folder)
+        if not files:
+            return False, tr("The input folder contains no .las, .laz or .copc.laz files: {}").format(folder)
+        duplicates = duplicate_stems(files)
+        if duplicates:
+            return False, tr(
+                "Several input files would get the same output file names (e.g. tile.las and tile.laz): {}. "
+                "Rename or remove one of them.").format(", ".join(duplicates))
+        problems = files_without_projected_crs(files)
+        if problems:
+            return False, tr(
+                "The input point clouds must have a projected coordinate reference system (units in meters). "
+                "Please assign a projected coordinate reference system to these files and run the algorithm "
+                "again:\n{}").format("\n".join("{}: {}".format(name, reason) for name, reason in problems))
         return True, ""
 
     def processAlgorithm(self, parameters, context, feedback):
@@ -284,22 +354,25 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
 
         feedback.pushInfo(tr("{} tree tops, {} crowns").format(outputs.n_trees, outputs.n_crowns))
         layers = [
-            (outputs.dtm, self.DTM, tr("DTM"), None),
-            (outputs.chm, self.CHM, tr("CHM"), None),
-            (outputs.echm, self.ECHM, tr("Enhanced CHM"), None),
-            (outputs.crowns, self.CROWNS, tr("Crowns"), crown_symbol),
-            (outputs.tree_tops, self.TREE_TOPS, tr("Tree tops"), top_symbol),
+            (outputs.dtm, self.DTM, tr("DTM"), "_dtm.tif", None),
+            (outputs.chm, self.CHM, tr("CHM"), "_chm.tif", None),
+            (outputs.echm, self.ECHM, tr("Enhanced CHM"), "_echm.tif", None),
+            (outputs.crowns, self.CROWNS, tr("Crowns"), "_crowns.gpkg", crown_symbol),
+            (outputs.tree_tops, self.TREE_TOPS, tr("Tree tops"), "_tree_tops.gpkg", top_symbol),
         ]
-        for order, (path, output_name, layer_name, symbol) in enumerate(layers):
-            if not path or not os.path.exists(path):
-                continue
-            details = QgsProcessingContext.LayerDetails(layer_name, context.project(), output_name)
-            details.layerSortKey = order
-            context.addLayerToLoadOnCompletion(path, details)
-            if symbol is not None:
-                # Processing applies post-processors after this algorithm instance may be gone
-                _POST_PROCESSORS[path] = SymbolStyler(symbol)
-                context.layerToLoadOnCompletionDetails(path).setPostProcessor(_POST_PROCESSORS[path])
+        for order, (paths, output_name, layer_name, suffix, symbol) in enumerate(layers):
+            for path in paths:
+                if not os.path.exists(path):
+                    continue
+                stem = os.path.basename(path)[:-len(suffix)]
+                details = QgsProcessingContext.LayerDetails(
+                    "{} {}".format(layer_name, stem), context.project(), output_name)
+                details.layerSortKey = order
+                context.addLayerToLoadOnCompletion(path, details)
+                if symbol is not None:
+                    # Processing applies post-processors after this algorithm instance may be gone
+                    _POST_PROCESSORS[path] = SymbolStyler(symbol)
+                    context.layerToLoadOnCompletionDetails(path).setPostProcessor(_POST_PROCESSORS[path])
         for path in outputs.normalized:
             feedback.pushInfo(tr("Normalized point cloud: {}").format(path))
 
